@@ -1,0 +1,20 @@
+# Builds images on the byvko-dev in-cluster runners; the steps live in
+# byvko-dev/.github/.github/workflows/build-image.yml.
+name: Build
+
+# Separate from docker.yml, which publishes rootless release images on GitHub-hosted runners.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  seanime:
+    uses: byvko-dev/.github/.github/workflows/build-image.yml@main
+    with:
+      image: seanime
+      build-args: VCS_REF=${{ github.sha }}
