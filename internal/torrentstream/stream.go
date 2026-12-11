@@ -115,23 +115,53 @@ func (r *Repository) dropStalePlaybackTorrent(stream *playbackTorrent) {
 	r.client.removeTorrentFiles(infoHash)
 }
 
-func (r *Repository) beginPreloadRequest(ctx context.Context) (context.Context, func()) {
+func (r *Repository) beginPreloadRequest(ctx context.Context, opts *StartStreamOptions) (context.Context, func()) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	preloadCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	r.preloadCancelMu.Lock()
 	if r.preloadCancel != nil {
 		r.preloadCancel()
 	}
 	r.preloadCancel = cancel
+	r.preloadOpts = opts
+	r.preloadDone = done
 	r.preloadCancelMu.Unlock()
 
 	return preloadCtx, func() {
 		r.preloadCancelMu.Lock()
-		r.preloadCancel = nil
+		if r.preloadDone == done {
+			r.preloadCancel = nil
+			r.preloadOpts = nil
+			r.preloadDone = nil
+		}
 		r.preloadCancelMu.Unlock()
 		cancel()
+		close(done)
+	}
+}
+
+// awaitOrCancelPreload lets an in-flight preload of the episode a start asks
+// for finish, so the start takes over what it prepared (an item page preloads
+// the episode Play will start, often seconds before Play); any other preload
+// is cancelled. Returns early if ctx ends.
+func (r *Repository) awaitOrCancelPreload(ctx context.Context, opts *StartStreamOptions) {
+	r.preloadCancelMu.Lock()
+	done := r.preloadDone
+	same := done != nil && opts != nil && opts.AutoSelect && opts.Torrent == nil &&
+		r.preloadOpts != nil && r.preloadOpts.AutoSelect && streamOptionsMatch(opts, r.preloadOpts)
+	r.preloadCancelMu.Unlock()
+	if !same {
+		r.cancelInFlightPreload()
+		return
+	}
+	r.logger.Debug().Int("mediaId", opts.MediaId).Int("episodeNumber", opts.EpisodeNumber).
+		Msg("torrentstream: Waiting for the preload of this episode")
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
@@ -151,10 +181,15 @@ func (r *Repository) StartStream(ctx context.Context, opts *StartStreamOptions) 
 		return errors.New("browser playback requires the native player and a client ID")
 	}
 	startLaunchTime := time.Now()
-	r.cancelInFlightPreload()
 	requestId := r.incStartRequestId()
 	ctx, finishStart := r.beginStartRequest(ctx, requestId)
 	defer finishStart()
+	// Registered first, so a newer start or a stop cancels this one while it
+	// waits for a preload.
+	r.awaitOrCancelPreload(ctx, opts)
+	if ctx.Err() != nil {
+		return nil
+	}
 
 	r.playback.currentVideoDuration = 0
 	// DEVNOTE: Do not
@@ -311,7 +346,7 @@ func (r *Repository) StartStream(ctx context.Context, opts *StartStreamOptions) 
 	if usedPreparedStream {
 		metadataRetrievalDuration = 0
 	} else {
-		metadataRetrievalDuration = r.client.lastMetadataDuration
+		metadataRetrievalDuration = time.Duration(r.client.lastMetadataDuration.Load())
 	}
 
 	if !r.isLatestStartRequest(requestId) {
@@ -749,13 +784,21 @@ func (r *Repository) PreloadStream(ctx context.Context, opts *StartStreamOptions
 	if opts == nil {
 		return fmt.Errorf("torrentstream: No preload options provided")
 	}
-	ctx, finishPreload := r.beginPreloadRequest(ctx)
+	ctx, finishPreload := r.beginPreloadRequest(ctx, opts)
 	defer finishPreload()
 
 	r.streamActionMu.Lock()
 	defer r.streamActionMu.Unlock()
 
 	if err := ctx.Err(); err != nil {
+		return nil
+	}
+
+	// A preload that arrives late for the episode already playing would put
+	// the playing torrent in the preload slot.
+	if playing, ok := r.previousStreamOptions.Get(); ok && r.client.currentTorrent.IsPresent() && streamOptionsMatch(opts, playing) {
+		r.logger.Debug().Int("mediaId", opts.MediaId).Int("episodeNumber", opts.EpisodeNumber).
+			Msg("torrentstream: Not preloading the episode that is playing")
 		return nil
 	}
 

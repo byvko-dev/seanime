@@ -196,7 +196,7 @@ func (r *Repository) findBestTorrent(ctx context.Context, media *anilist.Complet
 	profile := db_bridge.ResolveAutoSelectProfile(r.db, media.GetID(), resolution)
 
 	if reused, ok := r.tryReuseActiveBatch(media, aniDbEpisode, episodeNumber, profile, isPreload); ok {
-		r.client.lastMetadataDuration = 0
+		r.client.lastMetadataDuration.Store(0)
 		return reused, nil
 	}
 
@@ -264,7 +264,7 @@ func (r *Repository) findBestTorrentFromManualSelection(ctx context.Context, t *
 		if existing, found := r.client.HasLoadedTorrent(t.InfoHash); found {
 			selectedTorrent = existing
 			reusedLoaded = true
-			r.client.lastMetadataDuration = 0
+			r.client.lastMetadataDuration.Store(0)
 		}
 	}
 

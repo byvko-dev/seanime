@@ -67,6 +67,8 @@ type (
 		startCancelId         uint64
 		preloadCancelMu       sync.Mutex
 		preloadCancel         context.CancelFunc
+		preloadOpts           *StartStreamOptions // What the in-flight preload prepares
+		preloadDone           chan struct{}       // Closed when the in-flight preload ends
 		batchReuseMu          sync.RWMutex
 		lastAutoSelectedBatch *autoSelectedBatch
 		shouldPreloadStream   atomic.Bool // Flag on whether the client should prepare a stream

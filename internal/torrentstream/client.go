@@ -16,6 +16,7 @@ import (
 	"seanime/internal/util"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	alog "github.com/anacrolix/log"
@@ -45,8 +46,11 @@ type (
 		lastBytesReadUseful         int64     // Track the last bytes read useful data
 		lastBytesWrittenData        int64     // Track the last bytes written data
 		lastFileCleanup             time.Time
-		lastMetadataDuration        time.Duration // Track the duration of the last metadata fetch
-		lastProgressLog             time.Time     // Track when we last logged progress
+		lastMetadataDuration        atomic.Int64 // Nanoseconds the last metadata fetch took; candidates fetch at once
+		lastProgressLog             time.Time    // Track when we last logged progress
+
+		addingMu sync.Mutex
+		adding   map[metainfo.Hash]int // Torrents auto-select is checking (AddCandidateTorrent)
 	}
 
 	TorrentStatus struct {
@@ -395,7 +399,6 @@ func (c *Client) addTorrentMagnet(ctx context.Context, magnet string) (*torrent.
 	if err != nil {
 		return nil, err
 	}
-
 	// Add supplemental trackers before waiting for metadata so public magnets
 	// discover peers faster instead of waiting until GotInfo completes.
 	addedPreMetadataTrackers := false
@@ -409,7 +412,7 @@ func (c *Client) addTorrentMagnet(ctx context.Context, magnet string) (*torrent.
 	startMetadata := time.Now()
 	select {
 	case <-t.GotInfo():
-		c.lastMetadataDuration = time.Since(startMetadata)
+		c.lastMetadataDuration.Store(int64(time.Since(startMetadata)))
 		if !addedPreMetadataTrackers {
 			c.onTorrentInfoLoaded(t)
 		}
@@ -418,14 +421,91 @@ func (c *Client) addTorrentMagnet(ctx context.Context, magnet string) (*torrent.
 		//t.Drop()
 		return nil, errors.New("torrent closed")
 	case <-ctx.Done():
-		t.Drop()
+		c.dropUnlessShared(t)
 		return nil, ctx.Err()
 	case <-time.After(1 * time.Minute):
-		t.Drop()
+		c.dropUnlessShared(t)
 		return nil, errors.New("timeout waiting for torrent info")
 	}
 	c.repository.logger.Info().Msgf("torrentstream: Torrent added: %s", t.InfoHash().HexString())
 	return t, nil
+}
+
+// dropUnlessShared drops a torrent whose add was abandoned, unless another
+// auto-select candidate is checking the same one.
+func (c *Client) dropUnlessShared(t *torrent.Torrent) {
+	c.addingMu.Lock()
+	shared := c.adding[t.InfoHash()] > 1
+	c.addingMu.Unlock()
+	if !shared {
+		t.Drop()
+	}
+}
+
+// AddCandidateTorrent adds a torrent auto-select is checking, while others
+// may be checked next to it. Until release is called, no other add drops it
+// as excess. owned reports whether this call added it, rather than finding
+// it already in the client (the active stream, a preload, or another
+// candidate's), so only an owned torrent is removed when its candidate loses.
+func (c *Client) AddCandidateTorrent(ctx context.Context, magnet string) (t *torrent.Torrent, owned bool, release func(), err error) {
+	if c.torrentClient.IsAbsent() {
+		return nil, false, func() {}, errors.New("torrent client is not initialized")
+	}
+	m, parseErr := metainfo.ParseMagnetUri(magnet)
+	if parseErr != nil {
+		// A .torrent URL or file: added as before, and never removed here.
+		t, err = c.AddTorrent(ctx, magnet)
+		return t, false, func() {}, err
+	}
+	hash := m.InfoHash
+	c.addingMu.Lock()
+	_, existed := c.torrentClient.MustGet().Torrent(hash)
+	if c.adding == nil {
+		c.adding = make(map[metainfo.Hash]int)
+	}
+	c.adding[hash]++
+	c.addingMu.Unlock()
+	var once sync.Once
+	release = func() { once.Do(func() { c.markAdding(hash, -1) }) }
+
+	t, err = c.addTorrentMagnet(ctx, magnet)
+	if err != nil {
+		release()
+		return nil, false, func() {}, err
+	}
+	// No excess sweep here: a candidate that loses would drop the winner
+	// before it plays. DropExcessTorrents runs once the winner is known.
+	return t, !existed, release, nil
+}
+
+// DropExcessTorrents drops torrents nothing uses, keeping winner, the
+// playing and preloaded torrents and any a candidate is still checking.
+func (c *Client) DropExcessTorrents(winner *torrent.Torrent) {
+	c.dropExcessTorrents(winner.InfoHash())
+}
+
+// RemoveCandidateTorrent removes the torrent of a candidate auto-select did
+// not pick, unless it is in use: being checked for another candidate, playing,
+// or preloaded.
+func (c *Client) RemoveCandidateTorrent(t *torrent.Torrent) {
+	if c.torrentClient.IsAbsent() {
+		return
+	}
+	hash := t.InfoHash()
+	// Under the claims lock, so no candidate claims it between the check and
+	// the drop; and only this exact torrent, not one added again since.
+	c.addingMu.Lock()
+	defer c.addingMu.Unlock()
+	if c.adding[hash] > 0 ||
+		(c.currentTorrent.IsPresent() && c.currentTorrent.MustGet().InfoHash() == hash) ||
+		(c.repository.preloadedStream.IsPresent() && c.repository.preloadedStream.MustGet().Torrent.InfoHash() == hash) {
+		return
+	}
+	if current, ok := c.torrentClient.MustGet().Torrent(hash); !ok || current != t {
+		return
+	}
+	t.Drop()
+	c.removeTorrentFiles(hash)
 }
 
 func (c *Client) addTorrentFromFile(ctx context.Context, fp string) (*torrent.Torrent, error) {
@@ -441,7 +521,7 @@ func (c *Client) addTorrentFromFile(ctx context.Context, fp string) (*torrent.To
 	startMetadata := time.Now()
 	select {
 	case <-t.GotInfo():
-		c.lastMetadataDuration = time.Since(startMetadata)
+		c.lastMetadataDuration.Store(int64(time.Since(startMetadata)))
 		c.onTorrentInfoLoaded(t)
 		break
 	case <-t.Closed():
@@ -492,7 +572,7 @@ func (c *Client) addTorrentFromDownloadURL(ctx context.Context, url string) (*to
 	startMetadata := time.Now()
 	select {
 	case <-t.GotInfo():
-		c.lastMetadataDuration = time.Since(startMetadata)
+		c.lastMetadataDuration.Store(int64(time.Since(startMetadata)))
 		c.onTorrentInfoLoaded(t)
 		break
 	case <-t.Closed():
@@ -652,6 +732,19 @@ func (c *Client) dropTorrents() {
 }
 
 // dropExcessTorrents drops all torrents except the current stream, prepared stream, and explicit keep hashes.
+// markAdding counts a torrent in or out of the ones being added right now.
+func (c *Client) markAdding(hash metainfo.Hash, delta int) {
+	c.addingMu.Lock()
+	defer c.addingMu.Unlock()
+	if c.adding == nil {
+		c.adding = make(map[metainfo.Hash]int)
+	}
+	c.adding[hash] += delta
+	if c.adding[hash] <= 0 {
+		delete(c.adding, hash)
+	}
+}
+
 func (c *Client) dropExcessTorrents(keep ...metainfo.Hash) {
 	if c.torrentClient.IsAbsent() {
 		return
@@ -667,6 +760,13 @@ func (c *Client) dropExcessTorrents(keep ...metainfo.Hash) {
 	if c.currentTorrent.IsPresent() {
 		keepHashes[c.currentTorrent.MustGet().InfoHash()] = true
 	}
+
+	// Keep torrents auto-select is still checking
+	c.addingMu.Lock()
+	for hash := range c.adding {
+		keepHashes[hash] = true
+	}
+	c.addingMu.Unlock()
 
 	// Keep prepared torrent
 	if c.repository.preloadedStream.IsPresent() {

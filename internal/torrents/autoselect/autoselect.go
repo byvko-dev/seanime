@@ -57,6 +57,8 @@ type (
 		DebridTorrent   *debrid.TorrentInfo         // For debrid
 		DebridFileID    string                      // For debrid
 		OriginalTorrent *hibiketorrent.AnimeTorrent // The original torrent object
+		// The torrent was added for this candidate, not found in the client.
+		owned bool
 	}
 
 	StreamAutoSelectStatusPayload struct {
@@ -92,8 +94,11 @@ func New(opts *NewAutoSelectOptions) *AutoSelect {
 }
 
 type TorrentClient interface {
-	AddTorrent(ctx context.Context, magnet string) (*torrent.Torrent, error)
-	RemoveTorrent(hash string) error
+	// AddCandidateTorrent adds a candidate's torrent; see
+	// torrentstream.Client.AddCandidateTorrent.
+	AddCandidateTorrent(ctx context.Context, magnet string) (t *torrent.Torrent, owned bool, release func(), err error)
+	RemoveCandidateTorrent(t *torrent.Torrent)
+	DropExcessTorrents(winner *torrent.Torrent)
 }
 
 type DebridClient interface {
@@ -165,6 +170,11 @@ func (s *AutoSelect) updateCandidates(ctx context.Context, list []AutoSelectCand
 func (s *AutoSelect) updateCandidateStatus(ctx context.Context, name string, statusStr string) {
 	s.statusMu.Lock()
 	defer s.statusMu.Unlock()
+	// A candidate check cancelled because another won, or after the search
+	// ended, must not overwrite the status the UI shows now.
+	if ctx.Err() != nil {
+		return
+	}
 	if status, ok := ctx.Value(statusKey).(*StreamAutoSelectStatusPayload); ok {
 		for i, c := range status.Candidates {
 			if c.Name == name {
@@ -221,6 +231,9 @@ func (s *AutoSelect) FindBestTorrent(
 	s.updateStatus(status)
 
 	defer func() {
+		// Checks that lost may still report; this is the last word.
+		s.statusMu.Lock()
+		defer s.statusMu.Unlock()
 		status.Active = false
 		s.updateStatus(status)
 	}()

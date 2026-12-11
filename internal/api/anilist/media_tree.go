@@ -81,14 +81,10 @@ func (m *CompleteAnime) FetchMediaTree(rel FetchMediaTreeRelation, anilistClient
 
 	doneCh := make(chan struct{})
 	processEdges(edges, rel, anilistClient, rl, tree, cache, doneCh)
-
-	for {
-		select {
-		case <-doneCh:
-			return nil
-		default:
-		}
-	}
+	// Blocks; polling the channel in a loop kept a core busy for the whole
+	// walk, which on a CPU-limited server slowed everything else down with it.
+	<-doneCh
+	return nil
 }
 
 // processEdges fetches the next node(s) for each edge in parallel.
